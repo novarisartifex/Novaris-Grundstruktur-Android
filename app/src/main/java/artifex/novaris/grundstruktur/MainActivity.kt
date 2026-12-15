@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.graphics.asImageBitmap
@@ -213,8 +214,8 @@ class MainActivity: ComponentActivity() {
             var status by remember { mutableStateOf("") }
             var busy by remember { mutableStateOf(false) }
             val scope= rememberCoroutineScope()
-            val tabs=listOf("people" to "Personen","districts" to "Bereiche & Gebiete","scenes" to "Szenen","world" to "Weltstruktur","media" to "Bilder")
-            val entries=remember(section,revision) { if(section=="media") emptyList() else store.entries(section) }
+            val tabs=listOf("people" to "Personen","districts" to "Bereiche & Gebiete","scenes" to "Szenen","production" to "Produktion","world" to "Weltstruktur","media" to "Bilder")
+            val entries=remember(section,revision) { if(section=="media" || section=="production") emptyList() else store.entries(section) }
             fun englishScene(id: String): JSONObject? {
                 val file = java.io.File(filesDir, "novaris-content/active/data/translations/en/scenes/$id.json")
                 return if (file.isFile) runCatching { JSONObject(file.readText()) }.getOrNull() else null
@@ -224,6 +225,13 @@ class MainActivity: ComponentActivity() {
                 (filter.isBlank() || (it.title+" "+it.category+" "+it.detail).contains(filter,true)) &&
                 (selectedCategory=="Alle" || it.category==selectedCategory) &&
                 (scenePerson.isBlank() || section!="scenes" || it.detail.contains(scenePerson,true))
+            }
+            fun runDataUpdate() {
+                busy=true
+                scope.launch {
+                    status=withContext(Dispatchers.IO) { try { checkData(this@MainActivity, store) } catch(e:Exception) { "Datenupdate: ${e.message ?: "Fehler"}" } }
+                    revision++;busy=false
+                }
             }
             MaterialTheme(colorScheme=darkColorScheme(primary=Gold,onPrimary=Night,background=Night,onBackground=Color(0xFFEEF2F7),surface=Panel,onSurface=Color(0xFFEEF2F7),onSurfaceVariant=Color(0xFFD1D5DB),outline=Color(0xFF9CA3AF))) {
                 Column(Modifier.fillMaxSize().background(Night).safeDrawingPadding()) {
@@ -272,6 +280,8 @@ class MainActivity: ComponentActivity() {
                                 }
                             }
                         }
+                    } else if (section == "production") {
+                        ProductionView(this@MainActivity, revision, busy, status, store.version()) { runDataUpdate() }
                     } else {
                     LazyColumn(contentPadding=PaddingValues(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)) {
                         item {
@@ -355,13 +365,7 @@ class MainActivity: ComponentActivity() {
                             OutlinedButton(enabled=!busy,onClick={ backupExport.launch("novaris-backup.zip") }) { Text("Backup speichern") }
                             OutlinedButton(enabled=!busy,onClick={ backupImport.launch(arrayOf("application/zip", "application/octet-stream")) }) { Text("Backup wiederherstellen") }
                             Text("Aktualisierungen",color=Gold)
-                            Button(enabled=!busy,onClick={
-                                busy=true
-                                scope.launch {
-                                    status=withContext(Dispatchers.IO) { try { checkData(this@MainActivity, store) } catch(e:Exception) { "Datenupdate: ${e.message ?: "Fehler"}" } }
-                                    revision++;busy=false
-                                }
-                            }) { Text("Daten prüfen") }
+                            Button(enabled=!busy,onClick={ runDataUpdate() }) { Text("Daten prüfen") }
                             OutlinedButton(enabled=!busy,onClick={
                                 busy=true
                                 scope.launch {
@@ -386,6 +390,206 @@ class MainActivity: ComponentActivity() {
                     }
                 }
             }
+        }
+    }
+}
+
+// ---- Produktion: 650 Szenen mit Prompts (Daten aus data/production/) ----
+private data class ProdCharacter(val id:String, val name:String, val done:Int, val total:Int)
+private data class ProdIndex(val done:Int, val total:Int, val characters:List<ProdCharacter>, val types:List<String>)
+private data class ProdScene(val id:String, val code:String, val title:String, val type:String, val status:String,
+    val characterId:String, val characterName:String, val description:String, val prompt:String,
+    val filename:String, val driveLink:String?, val thumb:String?)
+
+private fun productionTypeLabel(type:String): String = when(type) {
+    "Stories" -> "Geschichten"
+    "Christmas" -> "Weihnachten"
+    else -> type
+}
+
+private fun loadProductionIndex(activity: Activity): ProdIndex? {
+    val file = java.io.File(activity.filesDir, "novaris-content/active/data/production/index.json")
+    if (!file.isFile) return null
+    return runCatching {
+        val root = JSONObject(file.readText())
+        val totals = root.getJSONObject("totals")
+        val chars = mutableListOf<ProdCharacter>()
+        val charArray = root.getJSONArray("characters")
+        for (i in 0 until charArray.length()) {
+            val c = charArray.getJSONObject(i)
+            chars.add(ProdCharacter(c.getString("id"), c.getString("name"), c.getInt("done"), c.getInt("total")))
+        }
+        val typeOrder = listOf("Normal","Pin-up","Lingerie","Stories","Christmas","Workshop")
+        val typeKeys = root.optJSONObject("by_type")?.keys()?.asSequence()?.toSet() ?: emptySet()
+        ProdIndex(totals.getInt("done"), totals.getInt("total"), chars, typeOrder.filter { it in typeKeys })
+    }.getOrNull()
+}
+
+private fun loadProductionShard(activity: Activity, character: ProdCharacter): List<ProdScene> {
+    val file = java.io.File(activity.filesDir, "novaris-content/active/data/production/${character.id}.json")
+    if (!file.isFile) return emptyList()
+    return runCatching {
+        val array = JSONObject(file.readText()).getJSONArray("scenes")
+        (0 until array.length()).map { i ->
+            val s = array.getJSONObject(i)
+            ProdScene(
+                id = s.getString("id"),
+                code = s.getString("code"),
+                title = s.getString("title"),
+                type = s.getString("type"),
+                status = s.getString("status"),
+                characterId = character.id,
+                characterName = character.name,
+                description = s.optString("description"),
+                prompt = s.getString("prompt"),
+                filename = s.optString("filename"),
+                driveLink = s.optString("drive_link").takeIf { it.isNotBlank() },
+                thumb = s.optString("thumb").takeIf { it.isNotBlank() }
+            )
+        }
+    }.getOrDefault(emptyList())
+}
+
+private fun productionThumbBitmap(activity: Activity, thumbPath: String): androidx.compose.ui.graphics.ImageBitmap? {
+    val file = ShardedDataUpdater(activity).mediaFile(thumbPath) ?: return null
+    return runCatching {
+        val bitmap = if (thumbPath.endsWith(".b64")) {
+            val bytes = android.util.Base64.decode(file.readText().trim(), android.util.Base64.DEFAULT)
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        } else BitmapFactory.decodeFile(file.absolutePath)
+        bitmap?.asImageBitmap()
+    }.getOrNull()
+}
+
+@Composable
+private fun ProductionView(activity: Activity, revision:Int, busy:Boolean, status:String, dataVersion:Long, onDataUpdate: () -> Unit) {
+    val index = remember(revision) { loadProductionIndex(activity) }
+    if (index == null) {
+        Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("Produktion", color=Gold, style=MaterialTheme.typography.titleLarge, fontWeight=FontWeight.Bold)
+            Text("Produktionsdaten noch nicht geladen – bitte auf „Daten prüfen“ tippen. Danach stehen hier alle 650 Szenen mit Prompts bereit.")
+            Button(enabled=!busy, onClick=onDataUpdate) { Text("Daten prüfen") }
+            if (status.isNotBlank()) Text(status, modifier=Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(8.dp)).padding(12.dp))
+            Text("Offline-Datenversion: $dataVersion", color=Color.LightGray)
+        }
+        return
+    }
+    var selectedCharacter by remember(revision) { mutableStateOf<String?>(null) }
+    var selectedType by remember(revision) { mutableStateOf<String?>(null) }
+    var selectedStatus by remember(revision) { mutableStateOf<String?>(null) }
+    var search by remember(revision) { mutableStateOf("") }
+    val shardCache = remember(revision) { mutableStateMapOf<String, List<ProdScene>>() }
+    var loading by remember(revision) { mutableStateOf(false) }
+    LaunchedEffect(selectedCharacter, revision) {
+        val needed = if (selectedCharacter == null) index.characters else index.characters.filter { it.id == selectedCharacter }
+        val missing = needed.filter { it.id !in shardCache }
+        if (missing.isNotEmpty()) {
+            loading = true
+            withContext(Dispatchers.IO) {
+                for (character in missing) shardCache[character.id] = loadProductionShard(activity, character)
+            }
+            loading = false
+        }
+    }
+    val scopedCharacters = if (selectedCharacter == null) index.characters else index.characters.filter { it.id == selectedCharacter }
+    val allScenes = scopedCharacters.flatMap { shardCache[it.id] ?: emptyList() }
+    val filtered = allScenes.filter { scene ->
+        (selectedType == null || scene.type == selectedType) &&
+        (selectedStatus == null || scene.status == selectedStatus) &&
+        (search.isBlank() || (scene.title + " " + scene.code + " " + scene.id).contains(search, true))
+    }
+    val fraction = if (index.total > 0) index.done.toFloat() / index.total.toFloat() else 0f
+    LazyColumn(contentPadding=PaddingValues(16.dp), verticalArrangement=Arrangement.spacedBy(12.dp)) {
+        item {
+            Text("${index.done} / ${index.total} fertig", color=Gold, style=MaterialTheme.typography.titleLarge, fontWeight=FontWeight.Bold)
+            Spacer(Modifier.height(6.dp))
+            LinearProgressIndicator(progress = { fraction }, modifier=Modifier.fillMaxWidth(), color=Gold)
+            val selected = index.characters.firstOrNull { it.id == selectedCharacter }
+            if (selected != null) {
+                Spacer(Modifier.height(6.dp))
+                Text("${selected.name}: ${selected.done}/${selected.total} fertig", color=Color.LightGray)
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                FilterChip(selected=selectedCharacter==null, onClick={selectedCharacter=null}, label={Text("Alle Figuren")}, modifier=Modifier.padding(end=6.dp))
+                index.characters.forEach { character ->
+                    FilterChip(selected=selectedCharacter==character.id, onClick={selectedCharacter=character.id}, label={Text(character.name)}, modifier=Modifier.padding(end=6.dp))
+                }
+            }
+            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                FilterChip(selected=selectedType==null, onClick={selectedType=null}, label={Text("Alle Typen")}, modifier=Modifier.padding(end=6.dp))
+                index.types.forEach { type ->
+                    FilterChip(selected=selectedType==type, onClick={selectedType=type}, label={Text(productionTypeLabel(type))}, modifier=Modifier.padding(end=6.dp))
+                }
+            }
+            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                FilterChip(selected=selectedStatus==null, onClick={selectedStatus=null}, label={Text("Alle Status")}, modifier=Modifier.padding(end=6.dp))
+                FilterChip(selected=selectedStatus=="fertig", onClick={selectedStatus="fertig"}, label={Text("Fertig")}, modifier=Modifier.padding(end=6.dp))
+                FilterChip(selected=selectedStatus=="offen", onClick={selectedStatus="offen"}, label={Text("Offen")}, modifier=Modifier.padding(end=6.dp))
+            }
+            OutlinedTextField(value=search, onValueChange={search=it}, label={Text("Suchen (Titel oder Code)")}, modifier=Modifier.fillMaxWidth(), singleLine=true)
+            Spacer(Modifier.height(6.dp))
+            Text(if (loading) "Szenen laden …" else "${filtered.size} Szenen", color=Gold)
+        }
+        items(filtered, key={it.id}) { scene ->
+            var expanded by remember(scene.id) { mutableStateOf(false) }
+            Card(colors=CardDefaults.cardColors(containerColor=Panel), border=BorderStroke(1.dp, Gold.copy(alpha=.25f)), shape=RoundedCornerShape(16.dp), modifier=Modifier.fillMaxWidth()) {
+                Column(Modifier.clickable { expanded=!expanded }.padding(16.dp)) {
+                    if (scene.thumb != null) {
+                        val bitmap = remember(scene.thumb, revision) { productionThumbBitmap(activity, scene.thumb) }
+                        if (bitmap != null) {
+                            Image(bitmap=bitmap, contentDescription=scene.title, contentScale=ContentScale.Fit,
+                                modifier=Modifier.fillMaxWidth().heightIn(max=220.dp))
+                            Spacer(Modifier.height(10.dp))
+                        }
+                    }
+                    Row(verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
+                        Text(scene.code + " · " + productionTypeLabel(scene.type), color=Gold, style=MaterialTheme.typography.labelMedium, modifier=Modifier.weight(1f))
+                        val fertig = scene.status == "fertig"
+                        Text(if (fertig) "Fertig" else "Offen",
+                            color=if (fertig) Color.White else Color.LightGray,
+                            style=MaterialTheme.typography.labelMedium,
+                            modifier=Modifier.background(if (fertig) Color(0xFF1F7A3D) else Night, RoundedCornerShape(8.dp)).padding(horizontal=8.dp, vertical=3.dp))
+                    }
+                    Text(scene.title, style=MaterialTheme.typography.titleLarge, fontWeight=FontWeight.SemiBold)
+                    Text(scene.characterName, color=Color.LightGray, style=MaterialTheme.typography.labelMedium)
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                        Button(onClick={
+                            val clipboard = activity.getSystemService(android.content.ClipboardManager::class.java)
+                            clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("Novaris Prompt " + scene.code, scene.prompt))
+                            android.widget.Toast.makeText(activity, "Prompt kopiert: " + scene.code, android.widget.Toast.LENGTH_LONG).show()
+                        }) { Text("Prompt kopieren") }
+                        if (scene.driveLink != null) {
+                            OutlinedButton(onClick={
+                                runCatching { activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(scene.driveLink))) }
+                            }) { Text("Drive öffnen") }
+                        }
+                    }
+                    if (expanded) {
+                        Spacer(Modifier.height(10.dp))
+                        if (scene.description.isNotBlank()) {
+                            Text(scene.description)
+                            Spacer(Modifier.height(8.dp))
+                        }
+                        Text("Prompt", color=Gold, style=MaterialTheme.typography.labelMedium)
+                        SelectionContainer {
+                            Text(scene.prompt, style=MaterialTheme.typography.bodySmall)
+                        }
+                        if (scene.filename.isNotBlank()) {
+                            Spacer(Modifier.height(8.dp))
+                            Text(scene.filename, color=Color.LightGray, style=MaterialTheme.typography.labelMedium)
+                        }
+                    } else Text("⌄", color=Gold)
+                }
+            }
+        }
+        item {
+            HorizontalDivider()
+            Text("Aktualisierungen", color=Gold)
+            Button(enabled=!busy, onClick=onDataUpdate) { Text("Daten prüfen") }
+            if (status.isNotBlank()) Text(status, modifier=Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(8.dp)).padding(12.dp))
+            Text("Offline-Datenversion: $dataVersion", color=Color.LightGray)
         }
     }
 }
